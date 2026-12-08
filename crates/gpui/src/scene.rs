@@ -2190,6 +2190,81 @@ mod layer_filter_tests {
         assert_eq!(batches, vec![0..2, 2..3]);
     }
 
+    /// A renderer mixes a batch of backdrops from one copy of what lies under the batch, so no
+    /// two backdrops in a batch may overlap. One over another, by however little and whatever
+    /// its corners, takes a later batch and blurs what the one under it left. Backdrops that only
+    /// touch, like the strips of a haze on fractional edges, stay in one batch.
+    #[test]
+    fn no_two_backdrops_in_a_batch_overlap() {
+        let content_mask = ContentMask {
+            bounds: rect(0.0, 0.0, 400.0, 400.0),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(rect(0.0, 0.0, 400.0, 400.0)));
+        let strip = 125.0 / 64.0;
+        for index in 0..64 {
+            scene.insert_primitive(Backdrop {
+                blur: 1.25,
+                opacity: 1.0 - index as f32 / 64.0,
+                bounds: rect(0.0, index as f32 * strip, 400.0, strip),
+                content_mask,
+                ..Default::default()
+            });
+        }
+        // Rounded panes of two blurs from a fixed xorshift, over the haze and each other, some
+        // by a fraction of a pixel.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = |range: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000.0 * range
+        };
+        for _ in 0..120 {
+            let bounds = rect(next(360.0), next(360.0), 4.0 + next(60.0), 4.0 + next(60.0));
+            let blur = [2.0, 6.0][next(2.0) as usize];
+            let radius = ScaledPixels(next(12.0));
+            scene.insert_primitive(Backdrop {
+                blur,
+                opacity: 0.25 + next(0.75),
+                bounds,
+                content_mask,
+                corner_radii: Corners::all(radius),
+                ..Default::default()
+            });
+        }
+        scene.finish();
+
+        let batches: Vec<_> = scene
+            .batches()
+            .filter_map(|batch| match batch {
+                PrimitiveBatch::Backdrops(range) => Some(range),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(batches[0], 0..64, "the haze's strips stay one batch");
+        assert!(
+            batches.len() > 2,
+            "the panes overlap, {} batches",
+            batches.len()
+        );
+        let clipped =
+            |backdrop: &Backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds);
+        for range in batches {
+            let batch = &scene.backdrops[range.clone()];
+            for (index, under) in batch.iter().enumerate() {
+                for over in &batch[index + 1..] {
+                    assert!(
+                        !clipped(under).intersects(&clipped(over)),
+                        "batch {range:?} holds {:?} and {:?}",
+                        under.bounds,
+                        over.bounds
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_replay_that_closes_an_open_paint_layer_orders_afresh() {
         let mut painted = Scene::default();
