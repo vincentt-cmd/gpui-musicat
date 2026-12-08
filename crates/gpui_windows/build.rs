@@ -34,7 +34,6 @@ mod shader_compilation {
         // does not is drawn from another module's, so only its fragment half is compiled.
         let modules = [
             ("backdrop", true),
-            ("backdrop_punch", false),
             ("gaussian", true),
             ("pyramid_down", true),
             ("pyramid_up", false),
