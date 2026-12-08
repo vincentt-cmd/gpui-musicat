@@ -950,7 +950,9 @@ impl DirectXRenderer {
 
     /// Copies what a batch of backdrops at nesting `depth` draws over, within `clip` or all of
     /// it, into the backdrop target, which nothing reads once the batch's blur is made. The
-    /// batch mixes into that copy rather than blending into the target it replaces.
+    /// batch mixes into that copy rather than blending into the target it replaces. The scene
+    /// never batches two backdrops that overlap, so each mixes as if it were drawn alone, and one
+    /// over another blurs and copies afresh in a later batch.
     fn copy_under(
         &mut self,
         depth: usize,
@@ -3727,6 +3729,73 @@ mod backdrop_mix {
         anyhow::ensure!(
             plain.get_pixel(20, 32).0[0].abs_diff(inside) > 20,
             "inside the curve the stripes were not blurred ({inside})"
+        );
+        Ok(())
+    }
+
+    /// Two rounded hazes over black and white stripes, partly opaque, the second over a corner
+    /// of the first. The second takes a batch of its own, so it blurs and mixes what the first
+    /// left, exactly as if the first had been painted into the page beforehand.
+    #[::core::prelude::v1::test]
+    fn an_overlapping_haze_blurs_what_the_one_under_it_left() -> Result<()> {
+        let full = rect(0., 0., 64., 64.);
+        let frame = size(DevicePixels(64), DevicePixels(64));
+        let opaque = WindowBackgroundAppearance::Opaque;
+        let stripes = || {
+            (0..16).map(|stripe| {
+                let color = match stripe % 2 {
+                    0 => rgb(0x000000),
+                    _ => rgb(0xffffff),
+                };
+                quad(rect(stripe as f32 * 4., 0., 4., 64.), color.into())
+            })
+        };
+        let rounded = |bounds, opacity| Backdrop {
+            corner_radii: Corners::all(ScaledPixels(12.)),
+            ..backdrop(bounds, 3., opacity, full)
+        };
+        let under = rounded(rect(4., 4., 36., 36.), 0.6);
+        let over = rounded(rect(22., 22., 38., 38.), 0.75);
+        let first = render(&[(scene(stripes(), [under]), frame, opaque)])?.remove(0);
+        // What the first haze left, as one quad a pixel.
+        let painted: Vec<_> = first
+            .enumerate_pixels()
+            .map(|(x, y, pixel)| {
+                let [r, g, b, a] = pixel.0.map(|channel| channel as f32 / 255.);
+                quad(rect(x as f32, y as f32, 1., 1.), Rgba { r, g, b, a }.into())
+            })
+            .collect();
+        let images = render(&[
+            (scene(stripes(), [under, over]), frame, opaque),
+            (scene(painted, [over]), frame, opaque),
+            (scene(stripes(), [over]), frame, opaque),
+        ])?;
+        let (both, expected, alone) = (&images[0], &images[1], &images[2]);
+        let worst = both
+            .enumerate_pixels()
+            .flat_map(|(x, y, pixel)| {
+                let want = expected.get_pixel(x, y).0;
+                (0..4).map(move |channel| (pixel.0[channel].abs_diff(want[channel]), x, y))
+            })
+            .max()
+            .unwrap_or_default();
+        anyhow::ensure!(
+            worst.0 <= 1,
+            "({}, {}) is {:?} where the first haze painted in gives {:?}",
+            worst.1,
+            worst.2,
+            both.get_pixel(worst.1, worst.2).0,
+            expected.get_pixel(worst.1, worst.2).0
+        );
+        // Where both cover fully, mixing the second from the page under the first would give
+        // what the second alone gives over the page.
+        let apart = (26..36)
+            .flat_map(|y| (26..36).map(move |x| (x, y)))
+            .filter(|&(x, y)| both.get_pixel(x, y).0[0].abs_diff(alone.get_pixel(x, y).0[0]) > 8)
+            .count();
+        anyhow::ensure!(
+            apart > 50,
+            "only {apart} of 100 pixels under both hazes differ from the second haze alone"
         );
         Ok(())
     }
